@@ -207,3 +207,93 @@ def test_answers_use_a_low_temperature_and_the_built_messages():
 
     assert create.call_args.kwargs["temperature"] <= 0.3
     assert create.call_args.kwargs["messages"] == backend.build_messages("q", [_chunk(1, 0.9)])
+
+
+# Quiz mode: the copilot asks questions about the ticked documents and grades the replies.
+
+
+def _quiz(
+    message: str = "Quiz me on my documents.",
+    *,
+    history: list[dict[str, Any]] | None = None,
+    document_ids: list[str] | None = None,
+    relevant: list[dict[str, Any]] | None = None,
+    sampled: list[dict[str, Any]] | None = None,
+) -> tuple[Any, dict[str, mock.MagicMock]]:
+    """Run one quiz turn; return the response and the mocks it called."""
+    mocks = {
+        "generate_embedding": mock.MagicMock(return_value=[0.0]),
+        "query_similar": mock.MagicMock(return_value=relevant or []),
+        "sample_passages": mock.MagicMock(return_value=sampled or []),
+        "generate_answer": mock.MagicMock(return_value="Question 1: ..."),
+    }
+    with (
+        mock.patch.object(backend, "generate_embedding", mocks["generate_embedding"]),
+        mock.patch.object(backend, "query_similar", mocks["query_similar"]),
+        mock.patch.object(backend, "sample_passages", mocks["sample_passages"]),
+        mock.patch.object(backend, "generate_answer", mocks["generate_answer"]),
+    ):
+        request = backend.ChatRequest(
+            message=message, history=history, document_ids=document_ids, mode="quiz"
+        )
+        response = asyncio.run(backend.chat(request))
+    return response, mocks
+
+
+def test_a_quiz_turn_reads_relevant_and_random_passages_without_repeats():
+    """Passages near the reply grade it; random ones vary the next question; none twice."""
+    random_pick = {**_chunk(7, 0.01), "sampled": True}
+    response, mocks = _quiz(
+        relevant=[_chunk(1, 0.8), _chunk(2, 0.7)],
+        sampled=[{**_chunk(2, 0.02), "sampled": True}, random_pick],
+        document_ids=["doc"],
+    )
+
+    sent = mocks["generate_answer"].call_args.kwargs
+    assert [c["id"] for c in sent["excerpts"]] == ["doc_chunk_1", "doc_chunk_2", "doc_chunk_7"]
+    assert sent["system_prompt"] == backend.QUIZ_SYSTEM_PROMPT
+    assert sent["reply_label"] == "Student's reply"
+    assert mocks["sample_passages"].call_args.args == (backend.config.QUIZ_RANDOM_PASSAGES, ["doc"])
+    assert [s["sampled"] for s in response.sources] == [False, False, True]
+    assert response.answer == "Question 1: ..."
+
+
+def test_a_quiz_reply_is_matched_with_the_question_it_answers():
+    """The search for grading passages uses the last question and the student's reply."""
+    history = [
+        {"role": "user", "content": "Quiz me on my documents."},
+        {"role": "assistant", "content": "Question 1: What is NPV?"},
+    ]
+    _, mocks = _quiz("Discounted future cash flows", history=history)
+
+    searched = mocks["generate_embedding"].call_args.args[0]
+    assert searched == "Question 1: What is NPV?\n\nDiscounted future cash flows"
+
+
+def test_a_quiz_with_nothing_ticked_asks_for_a_document_and_calls_nothing():
+    """No documents ticked: no search and no model call, just a plain reply."""
+    response, mocks = _quiz(document_ids=[])
+
+    assert response.answer == backend.NOTHING_TO_QUIZ
+    assert response.sources == []
+    assert not mocks["generate_embedding"].called
+    assert not mocks["generate_answer"].called
+
+
+def test_the_quiz_reply_label_replaces_question_in_the_last_turn():
+    """In a quiz the student's turn is their answer, not a question."""
+    messages = backend.build_messages("NPV", [_chunk(1, 0.9)], reply_label="Student's reply")
+
+    assert messages[-1]["content"].endswith("Student's reply: NPV")
+
+
+def test_sampled_passages_come_from_the_ticked_documents_and_are_marked():
+    """A random draw: query_similar with a random vector, filtered to the ticked documents."""
+    query = mock.MagicMock(return_value=[_chunk(3, 0.0)])
+    with mock.patch.object(backend, "query_similar", query):
+        picked = backend.sample_passages(3, ["doc"])
+
+    vector = query.call_args.args[0]
+    assert len(vector) == backend.config.EMBEDDING_DIMENSIONS
+    assert query.call_args.kwargs == {"top_k": 3, "document_ids": ["doc"]}
+    assert picked == [{**_chunk(3, 0.0), "sampled": True}]

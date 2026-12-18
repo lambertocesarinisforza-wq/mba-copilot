@@ -12,7 +12,10 @@ export interface Source {
   score: number;
   filename: string;
   document_id: string;
+  sampled?: boolean; // Quiz mode: drawn at random to vary the questions, so no relevance score
 }
+
+export type ChatMode = 'chat' | 'quiz';
 
 export interface Document {
   id: string;
@@ -26,6 +29,7 @@ export interface ChatRequest {
   history?: { role: string; content: string }[];
   settings?: ChatSettings;
   document_ids?: string[]; // Filter to specific documents
+  mode?: ChatMode; // 'quiz': the copilot asks questions and grades the answers
 }
 
 export interface ChatResponse {

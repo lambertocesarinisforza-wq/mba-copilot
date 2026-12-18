@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FileText,
   FolderUp,
+  GraduationCap,
   Menu,
   MessageSquarePlus,
   Send,
@@ -21,6 +22,7 @@ import PasswordGate from './components/PasswordGate';
 import SetupDiagnostics from './components/SetupDiagnostics';
 import SettingsModal, { loadSettings } from './components/SettingsModal';
 import type {
+  ChatMode,
   ChatResponse,
   ChatSettings,
   DiagnosticsResult,
@@ -142,6 +144,8 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
+  // Quiz mode: the copilot asks questions about the ticked documents and grades the answers.
+  const [quizMode, setQuizMode] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   // The latest lists, for code that reads them after an await or from a callback made
@@ -249,17 +253,21 @@ export default function Home() {
     }
   }, [error]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!input.trim() || isLoading) return;
+  // Send one message and add the reply. `history` is the conversation before it (a new quiz
+  // starts from an empty one). Returns false when nothing was sent.
+  const sendMessage = async (
+    userMessage: string,
+    mode: ChatMode,
+    history: Message[],
+  ): Promise<boolean> => {
+    if (!userMessage || isLoading) return false;
     // undefined searches every document, [] none, and null means the document list
     // hasn't loaded, so the ticks can't be honoured yet (see lib/selection.ts).
     const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
-    if (scope === null) return;
+    if (scope === null) return false;
 
-    const userMessage = input.trim();
     setInput('');
-    setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+    setMessages([...history, { role: 'user', content: userMessage }]);
     setIsLoading(true);
     setError(null);
 
@@ -269,9 +277,10 @@ export default function Home() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: userMessage,
-          history: messages.map(({ role, content }) => ({ role, content })), // Only send role and content, not sources
+          history: history.map(({ role, content }) => ({ role, content })), // Only send role and content, not sources
           settings: settings,
           document_ids: scope,
+          mode,
         }),
       });
 
@@ -303,6 +312,34 @@ export default function Home() {
     } finally {
       setIsLoading(false);
     }
+    return true;
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await sendMessage(input.trim(), quizMode ? 'quiz' : 'chat', messages);
+  };
+
+  // Start a quiz in a fresh conversation. Whatever is typed in the box becomes its topic.
+  const startQuiz = async () => {
+    if (messages.length > 0 && !confirm('Start a quiz? The current conversation will be cleared.')) {
+      return;
+    }
+    const topic = input.trim();
+    setExpandedSources(new Set());
+    setQuizMode(true);
+    const sent = await sendMessage(
+      topic ? `Quiz me on: ${topic}` : 'Quiz me on my documents.',
+      'quiz',
+      [],
+    );
+    if (!sent) setQuizMode(false);
+  };
+
+  // End the quiz: the copilot gives the final score and what to review.
+  const endQuiz = async () => {
+    await sendMessage('Stop the quiz and tell me how I did.', 'quiz', messages);
+    setQuizMode(false);
   };
 
   const processFiles = useCallback(async (files: File[]) => {
@@ -676,6 +713,7 @@ export default function Home() {
     setInput('');
     setError(null);
     setExpandedSources(new Set());
+    setQuizMode(false);
   };
 
   const toggleSources = (messageIndex: number) => {
@@ -866,8 +904,13 @@ export default function Home() {
             <div className="flex-1">
               <h1 className="text-xl font-semibold text-slate-800">MBA Copilot</h1>
               <div className="flex items-center gap-3">
+                {quizMode && (
+                  <span className="text-xs font-semibold text-columbia-700 bg-columbia-100 px-2 py-0.5 rounded-full">
+                    Quiz
+                  </span>
+                )}
                 <p className="text-sm text-slate-500 hidden sm:block">
-                  Searching {searchScope}
+                  {quizMode ? 'Quizzing you on' : 'Searching'} {searchScope}
                 </p>
                 {messages.length > 0 && (
                   <div className="hidden sm:flex items-center gap-2">
@@ -899,6 +942,26 @@ export default function Home() {
                 )}
               </div>
             </div>
+            {quizMode ? (
+              <button
+                onClick={endQuiz}
+                disabled={isLoading}
+                className="px-3 py-2 text-sm font-medium text-columbia-700 border border-columbia-300 hover:bg-columbia-50 rounded-lg transition-colors disabled:opacity-50"
+                title="End the quiz and see your score"
+              >
+                End quiz
+              </button>
+            ) : (
+              <button
+                onClick={startQuiz}
+                disabled={isLoading || !documentsLoaded || documents.length === 0}
+                className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-columbia-700 hover:bg-columbia-50 rounded-lg transition-colors disabled:opacity-50"
+                title="Test your knowledge: the copilot asks questions about your ticked documents (type a topic first to focus it)"
+              >
+                <GraduationCap className="w-5 h-5" />
+                <span className="hidden sm:inline">Quiz me</span>
+              </button>
+            )}
             <button
               onClick={handleNewChat}
               className="p-2 hover:bg-slate-100 rounded-lg transition-colors"
@@ -938,6 +1001,18 @@ export default function Home() {
                     </button>
                   ))}
                 </div>
+                <button
+                  onClick={startQuiz}
+                  disabled={isLoading || !documentsLoaded || documents.length === 0}
+                  className="mt-6 inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-columbia-600 rounded-lg hover:bg-columbia-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                >
+                  <GraduationCap className="w-4 h-4" />
+                  Test my knowledge
+                </button>
+                <p className="mt-2 text-xs text-slate-500">
+                  I&apos;ll ask questions about your ticked documents and grade your answers. Type a
+                  topic first to focus the quiz.
+                </p>
               </div>
             ) : (
               <div className="max-w-3xl mx-auto space-y-6">
@@ -995,7 +1070,7 @@ export default function Home() {
                                       </span>
                                     </div>
                                     <span className="text-xs font-bold text-columbia-600 bg-columbia-100 px-2 py-0.5 rounded-full">
-                                      {Math.round(source.score * 100)}%
+                                      {source.sampled ? 'quiz pick' : `${Math.round(source.score * 100)}%`}
                                     </span>
                                   </div>
                                   {source.text && (
@@ -1036,7 +1111,9 @@ export default function Home() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={
-                  !documentsLoaded
+                  quizMode
+                    ? 'Type your answer, or ask for a hint or to skip...'
+                    : !documentsLoaded
                     ? (documentsError ?? 'Loading your documents...')
                     : documents.length === 0
                       ? 'Upload documents to get started...'
